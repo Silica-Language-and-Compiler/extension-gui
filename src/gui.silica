@@ -1,0 +1,1346 @@
+// gui: the client side of extension-gui, native macOS windows and widgets. It is pure Silica: it
+// builds commands, sends requests to the FFI workers (dangerous_gui@worker), and decodes the
+// workers' replies once the program has re-created them (SPEC.md §3).
+//
+// The program names every window, widget, menu item, timer, dialog and canvas with its own int64
+// id, above 0; id 0 makes an anonymous element that cannot be referred to and sends no events. A
+// whole interface is built in one apply request:
+//
+//     ui: string <- gui@window(1, "Hello", 320, 120,
+//         gui@padded(16, gui@column(0, 8, gui@join2(gui@label(2, "Name"), gui@button(3, "OK")))));
+//     _: boolean <- gui@apply(self(), 1, ui);
+//
+// The builders (window, column, button, set_text, fill_rect, menu_item ...) return a command as a
+// string; several commands, children, drawing ops or menu entries are joined with concat, join2 to
+// join8, or join on a list.
+//
+// Two workers serve the requests, both dangerous_gui@worker, spawned once in main, after
+// register_failure_reporter, by a module whose name starts with dangerous_ (one that uses
+// dangerous_gui must):
+//
+//     _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+//     _e: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_events, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+//
+// wait_event goes to :dangerous_gui_events, which blocks until an event comes; everything else to
+// :dangerous_gui_worker, so commands never wait behind events.
+//
+// A reply arrives as (:gui_reply, raw) with raw external-danger-touched. The receiving handler
+// re-creates it, then decodes it here:
+//
+//     r: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1048576 });
+//
+// Two builders are named differently from their protocol command: the element link is hyperlink
+// (link is an actor intrinsic and cannot name a function), and the drawing op clear is clear_to
+// (clear is the command that empties a container).
+
+// requests
+export apply/3;
+export wait_event/3;
+export get/3;
+export screen/2;
+export clipboard/2;
+export post_event/4;
+// windows
+export window/5;
+export close/1;
+export set_min_size/3;
+export set_resizable/2;
+export center/1;
+// layout elements
+export column/3;
+export row/3;
+export grid/4;
+export scroll/2;
+export group/3;
+export tabs/2;
+export tab/2;
+export split/3;
+export padded/2;
+export spacer/0;
+export separator/0;
+// control elements
+export label/2;
+export button/2;
+export checkbox/3;
+export switch/2;
+export radio_group/3;
+export text_field/3;
+export secure_field/2;
+export search_field/2;
+export text_area/2;
+export slider/4;
+export stepper/4;
+export progress/3;
+export spinner/1;
+export dropdown/3;
+export combo_box/3;
+export segmented/3;
+export date_picker/3;
+export color_well/2;
+export image/2;
+export image_pixels/4;
+export list/3;
+export table/3;
+export canvas/3;
+export hyperlink/3;
+// changing widgets
+export set_text/2;
+export set_value/2;
+export set_items/2;
+export set_enabled/2;
+export set_visible/2;
+export set_tooltip/2;
+export set_size/3;
+export set_font/3;
+export set_color/2;
+export set_editable/2;
+export set_image/2;
+export set_pixels/4;
+export focus/1;
+export append/2;
+export remove/1;
+export clear/1;
+export draw/2;
+export click/1;
+export answer/2;
+export choose/2;
+// the application
+export menu_bar/1;
+export context_menu/2;
+export alert/6;
+export open_panel/5;
+export save_panel/3;
+export timer/3;
+export set_clipboard/1;
+export open_url/1;
+export beep/0;
+export set_app_name/1;
+export snapshot/2;
+// menu entries
+export menu/2;
+export menu_item/3;
+export menu_separator/0;
+// drawing ops, for canvas draw
+export clear_to/1;
+export fill_rect/5;
+export stroke_rect/6;
+export fill_round_rect/6;
+export fill_oval/5;
+export stroke_oval/6;
+export line/6;
+export polygon/2;
+export polyline/3;
+export text/5;
+export pixels/7;
+export point/2;
+export points/1;
+// joining commands, elements, ops and entries; items text
+export join2/2;
+export join3/3;
+export join4/4;
+export join5/5;
+export join6/6;
+export join7/7;
+export join8/8;
+export join/1;
+export items/1;
+export cells/1;
+export split_lines/1;
+// colours
+export rgb/3;
+export rgba/4;
+export with_alpha/2;
+export black/0;
+export white/0;
+export gray/0;
+export red/0;
+export green/0;
+export blue/0;
+export yellow/0;
+export orange/0;
+export purple/0;
+export transparent/0;
+// replies
+export decode/1;
+export event_of/1;
+export state_of/1;
+export screen_of/1;
+export failed_command/1;
+// modifier keys, in an event's modifiers
+export has_shift/1;
+export has_control/1;
+export has_option/1;
+export has_command/1;
+export has_caps_lock/1;
+// key codes, in an event's key
+export key_return/0;
+export key_tab/0;
+export key_space/0;
+export key_delete/0;
+export key_escape/0;
+export key_forward_delete/0;
+export key_home/0;
+export key_end/0;
+export key_page_up/0;
+export key_page_down/0;
+export key_left/0;
+export key_right/0;
+export key_down/0;
+export key_up/0;
+// numbers
+export decimal/1;
+
+// ---- bytes ----------------------------------------------------------------------------------
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn digit_codes(n: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](48 + n % 10, acc)
+    produces
+        pure case n < 10 of {
+            true -> more;
+            false -> digit_codes(n / 10, more)
+        }
+    end
+}
+
+fn magnitude(n: int64) -> string {
+    sequence proc[mem(normal), transport]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        codes: List[int64, mem(normal)] <- digit_codes(n, none);
+        out: string <- bytes_of(codes)
+    produces
+        pure out
+    end
+}
+
+// n in decimal, with a '-' when it is negative.
+fn decimal(n: int64) -> string {
+    case n < 0 of {
+        true -> concat("-", magnitude(0 - n));
+        false -> magnitude(n)
+    }
+}
+
+// ---- fields ---------------------------------------------------------------------------------
+
+// One field: <decimal length>:<bytes>.
+fn framed(s: string) -> string {
+    concat(concat(decimal(length_bytes(s)), ":"), s)
+}
+
+fn framed_int(n: int64) -> string {
+    framed(decimal(n))
+}
+
+fn framed_flag(b: boolean) -> string {
+    case b of {
+        true -> "1:1";
+        false -> "1:0"
+    }
+}
+
+fn ints2(a: int64, b: int64) -> string {
+    concat(framed_int(a), framed_int(b))
+}
+
+fn ints3(a: int64, b: int64, c: int64) -> string {
+    concat(ints2(a, b), framed_int(c))
+}
+
+fn ints4(a: int64, b: int64, c: int64, d: int64) -> string {
+    concat(ints2(a, b), ints2(c, d))
+}
+
+// A command, element, drawing op or menu entry: one field holding its name and then its
+// arguments, which are fields already.
+fn cmd(name: string, args: string) -> string {
+    framed(concat(framed(name), args))
+}
+
+// An id and one string, the arguments of many elements and commands.
+fn id_text(name: string, id: int64, s: string) -> string {
+    cmd(name, concat(framed_int(id), framed(s)))
+}
+
+fn id_flag(name: string, id: int64, on: boolean) -> string {
+    cmd(name, concat(framed_int(id), framed_flag(on)))
+}
+
+fn id_int(name: string, id: int64, n: int64) -> string {
+    cmd(name, ints2(id, n))
+}
+
+// An id, items text and a selected index: radio_group, dropdown, segmented, list.
+fn id_items_selected(name: string, id: int64, items_text: string, selected: int64) -> string {
+    cmd(name, concat(concat(framed_int(id), framed(items_text)), framed_int(selected)))
+}
+
+// ---- joining --------------------------------------------------------------------------------
+
+// The pieces one after the other: commands for apply, children for a column, ops for draw,
+// entries for a menu. join2 is concat.
+fn join2(a: string, b: string) -> string {
+    concat(a, b)
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    concat(concat(a, b), c)
+}
+
+fn join4(a: string, b: string, c: string, d: string) -> string {
+    concat(concat(a, b), concat(c, d))
+}
+
+fn join5(a: string, b: string, c: string, d: string, e: string) -> string {
+    concat(join4(a, b, c, d), e)
+}
+
+fn join6(a: string, b: string, c: string, d: string, e: string, f: string) -> string {
+    concat(join4(a, b, c, d), concat(e, f))
+}
+
+fn join7(a: string, b: string, c: string, d: string, e: string, f: string, g: string) -> string {
+    concat(join4(a, b, c, d), join3(e, f, g))
+}
+
+fn join8(a: string, b: string, c: string, d: string, e: string, f: string, g: string, h: string) -> string {
+    concat(join4(a, b, c, d), join4(e, f, g, h))
+}
+
+fn joined_with(xs: List[string, mem(normal)], sep: string) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, t: List[string, mem(normal)]] -> case t of {
+            []: List[string, mem(normal)] -> h;
+            [_h: string, _t: List[string, mem(normal)]] -> concat(concat(h, sep), joined_with(t, sep))
+        }
+    }
+}
+
+// All the pieces of a list one after the other, for any number of commands, children, ops or
+// entries.
+fn join(xs: List[string, mem(normal)]) -> string {
+    joined_with(xs, "")
+}
+
+// Items text from a list: the entries with '\n' between, for radio_group, dropdown, combo_box,
+// segmented, list, set_items, alert buttons, open_panel extensions, table columns and rows.
+fn items(xs: List[string, mem(normal)]) -> string {
+    joined_with(xs, "\n")
+}
+
+// One table row from its cells: the cells with '\t' between. The rows of a table are then joined
+// with items.
+fn cells(xs: List[string, mem(normal)]) -> string {
+    joined_with(xs, "\t")
+}
+
+fn lines_from(s: string, i: int64, stop: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i < 0 of {
+        true -> {
+            sequence proc[mem(normal)]
+                out: List[string, mem(normal)] <- prepend[string, mem(normal)](slice(s, 0, stop), acc)
+            produces
+                pure out
+            end
+        };
+        false -> case at(s, i) == 10 of {
+            true -> {
+                sequence proc[mem(normal)]
+                    more: List[string, mem(normal)] <- prepend[string, mem(normal)](slice(s, i + 1, stop), acc)
+                produces
+                    pure lines_from(s, i - 1, i, more)
+                end
+            };
+            false -> lines_from(s, i - 1, stop, acc)
+        }
+    }
+}
+
+fn no_lines() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+// The other way round: the entries of text with '\n' between, such as the paths of a :chosen
+// event. A trailing '\n' is ignored; "" gives no entries.
+fn split_lines(s: string) -> List[string, mem(normal)] {
+    n: int64 <- length_bytes(s);
+    case n == 0 of {
+        true -> no_lines();
+        false -> case at(s, n - 1) == 10 of {
+            true -> lines_from(s, n - 2, n - 1, no_lines());
+            false -> lines_from(s, n - 1, n, no_lines())
+        }
+    }
+}
+
+// ---- colours --------------------------------------------------------------------------------
+
+fn channel(n: int64) -> int64 {
+    case n < 0 of {
+        true -> 0;
+        false -> case n > 255 of {
+            true -> 255;
+            false -> n
+        }
+    }
+}
+
+// A colour, packed 0xRRGGBBAA, from red, green, blue and alpha, each 0 to 255 (others are
+// clamped).
+fn rgba(r: int64, g: int64, b: int64, a: int64) -> int64 {
+    channel(r) * 16777216 + channel(g) * 65536 + channel(b) * 256 + channel(a)
+}
+
+// An opaque colour.
+fn rgb(r: int64, g: int64, b: int64) -> int64 {
+    rgba(r, g, b, 255)
+}
+
+// The same colour with another alpha, 0 to 255.
+fn with_alpha(color: int64, a: int64) -> int64 {
+    (color / 256) * 256 + channel(a)
+}
+
+// A few colours: black 0,0,0; white 255,255,255; gray 128,128,128; red 255,0,0; green 0,128,0;
+// blue 0,0,255; yellow 255,255,0; orange 255,165,0; purple 128,0,128; transparent is alpha 0.
+fn black() -> int64 {
+    rgb(0, 0, 0)
+}
+
+fn white() -> int64 {
+    rgb(255, 255, 255)
+}
+
+fn gray() -> int64 {
+    rgb(128, 128, 128)
+}
+
+fn red() -> int64 {
+    rgb(255, 0, 0)
+}
+
+fn green() -> int64 {
+    rgb(0, 128, 0)
+}
+
+fn blue() -> int64 {
+    rgb(0, 0, 255)
+}
+
+fn yellow() -> int64 {
+    rgb(255, 255, 0)
+}
+
+fn orange() -> int64 {
+    rgb(255, 165, 0)
+}
+
+fn purple() -> int64 {
+    rgb(128, 0, 128)
+}
+
+fn transparent() -> int64 {
+    0
+}
+
+// ---- requests -------------------------------------------------------------------------------
+
+fn op_code(op: atom) -> int64 {
+    case op of {
+        :apply -> 1;
+        :wait_event -> 2;
+        :get -> 3;
+        :screen -> 4;
+        :clipboard -> 5;
+        :post_event -> 6;
+        _: atom -> 0
+    }
+}
+
+fn post(op: atom, reply_to: actor_ref, id: int64, args: string) -> boolean {
+    to_worker((:gui_request, reply_to, id, op_code(op), args))
+}
+
+fn to_worker(msg: (:gui_request, actor_ref, int64, int64, string)) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_dangerous_registered(:dangerous_gui_worker, msg impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+fn to_events(msg: (:gui_request, actor_ref, int64, int64, string)) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_dangerous_registered(:dangerous_gui_events, msg impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// Runs commands in order: one command, or several joined. The reply goes to reply_to as
+// (:gui_reply, raw) and carries id back; its value is how many commands ran. The first command
+// that fails stops the rest (those before it stay done); failed_command on the reply's info says
+// which. true when the request was queued.
+fn apply(reply_to: actor_ref, id: int64, commands: string) -> boolean {
+    post(:apply, reply_to, id, commands)
+}
+
+// The next event; read the reply's info with event_of. timeout_ms -1 waits for ever, 0 does not
+// wait; with no event in time the reply is the error :timeout. Goes to :dangerous_gui_events.
+fn wait_event(reply_to: actor_ref, id: int64, timeout_ms: int64) -> boolean {
+    to_events((:gui_request, reply_to, id, op_code(:wait_event), framed_int(timeout_ms)))
+}
+
+// The state of a widget, window, menu item or timer; read the reply's info with state_of.
+fn get(reply_to: actor_ref, id: int64, widget: int64) -> boolean {
+    post(:get, reply_to, id, framed_int(widget))
+}
+
+// The main screen; read the reply's info with screen_of.
+fn screen(reply_to: actor_ref, id: int64) -> boolean {
+    post(:screen, reply_to, id, "")
+}
+
+// The clipboard's text, as the reply's data ("" if none).
+fn clipboard(reply_to: actor_ref, id: int64) -> boolean {
+    post(:clipboard, reply_to, id, "")
+}
+
+// Queues a :user event with value and text, for another actor to wake the one waiting for events.
+fn post_event(reply_to: actor_ref, id: int64, value: int64, text: string) -> boolean {
+    post(:post_event, reply_to, id, concat(framed_int(value), framed(text)))
+}
+
+// ---- windows --------------------------------------------------------------------------------
+
+// A window of content size width x height points, holding one element, centred and shown. It is
+// resizable, closable and minimisable; the red button sends :closed and removes it.
+fn window(id: int64, title: string, width: int64, height: int64, content: string) -> string {
+    cmd("window", join4(framed_int(id), framed(title), ints2(width, height), content))
+}
+
+// Closes and removes a window, with no :closed event.
+fn close(id: int64) -> string {
+    cmd("close", framed_int(id))
+}
+
+// The least content size of a window.
+fn set_min_size(id: int64, width: int64, height: int64) -> string {
+    cmd("set_min_size", ints3(id, width, height))
+}
+
+// Whether the user may resize a window.
+fn set_resizable(id: int64, on: boolean) -> string {
+    id_flag("set_resizable", id, on)
+}
+
+// Centres a window on the screen.
+fn center(id: int64) -> string {
+    cmd("center", framed_int(id))
+}
+
+// ---- layout ---------------------------------------------------------------------------------
+
+// Children one under the other, spacing points apart, as wide as the column.
+fn column(id: int64, spacing: int64, children: string) -> string {
+    cmd("column", concat(ints2(id, spacing), framed(children)))
+}
+
+// Children side by side, spacing points apart, centred vertically.
+fn row(id: int64, spacing: int64, children: string) -> string {
+    cmd("row", concat(ints2(id, spacing), framed(children)))
+}
+
+// Children in rows of columns cells (1 to 64), left to right.
+fn grid(id: int64, columns: int64, spacing: int64, children: string) -> string {
+    cmd("grid", concat(ints3(id, columns, spacing), framed(children)))
+}
+
+// One element in a vertically scrolling view.
+fn scroll(id: int64, child: string) -> string {
+    cmd("scroll", concat(framed_int(id), child))
+}
+
+// One element in a titled box.
+fn group(id: int64, title: string, child: string) -> string {
+    cmd("group", join3(framed_int(id), framed(title), child))
+}
+
+// Tabbed pages, each made with tab. Picking a tab sends :selected.
+fn tabs(id: int64, pages: string) -> string {
+    cmd("tabs", concat(framed_int(id), framed(pages)))
+}
+
+// One page of tabs. It has no id.
+fn tab(title: string, child: string) -> string {
+    cmd("tab", concat(framed(title), child))
+}
+
+// Panes with dividers the user can drag; vertical true puts them side by side.
+fn split(id: int64, vertical: boolean, children: string) -> string {
+    cmd("split", join3(framed_int(id), framed_flag(vertical), framed(children)))
+}
+
+// One element inset by amount points on all sides. It has no id.
+fn padded(amount: int64, child: string) -> string {
+    cmd("padded", concat(framed_int(amount), child))
+}
+
+// Takes the free space of a column or row.
+fn spacer() -> string {
+    cmd("spacer", "")
+}
+
+// A line between the children of a column (horizontal) or row (vertical).
+fn separator() -> string {
+    cmd("separator", "")
+}
+
+// ---- controls -------------------------------------------------------------------------------
+
+// Text that wraps to its width.
+fn label(id: int64, text: string) -> string {
+    id_text("label", id, text)
+}
+
+// A push button; sends :clicked.
+fn button(id: int64, text: string) -> string {
+    id_text("button", id, text)
+}
+
+// A check box; sends :toggled with value 0 or 1.
+fn checkbox(id: int64, text: string, checked: boolean) -> string {
+    cmd("checkbox", join3(framed_int(id), framed(text), framed_flag(checked)))
+}
+
+// An on/off switch; sends :toggled with value 0 or 1.
+fn switch(id: int64, on: boolean) -> string {
+    id_flag("switch", id, on)
+}
+
+// Radio buttons, one per item, in a column; selected is an index or -1 for none. Sends :selected
+// with the index and the item's title.
+fn radio_group(id: int64, items_text: string, selected: int64) -> string {
+    id_items_selected("radio_group", id, items_text, selected)
+}
+
+// A one-line text field; sends :changed with the text on every edit and :submitted on Return.
+fn text_field(id: int64, text: string, placeholder: string) -> string {
+    cmd("text_field", join3(framed_int(id), framed(text), framed(placeholder)))
+}
+
+// A password field; sends :changed and :submitted.
+fn secure_field(id: int64, placeholder: string) -> string {
+    id_text("secure_field", id, placeholder)
+}
+
+// A search field; sends :changed and :submitted.
+fn search_field(id: int64, placeholder: string) -> string {
+    id_text("search_field", id, placeholder)
+}
+
+// Many lines of text, scrolling; sends :changed with the text.
+fn text_area(id: int64, text: string) -> string {
+    id_text("text_area", id, text)
+}
+
+// A slider from min to max; sends :changed with the value.
+fn slider(id: int64, min: int64, max: int64, value: int64) -> string {
+    cmd("slider", ints4(id, min, max, value))
+}
+
+// Up and down arrows from min to max; sends :changed with the value.
+fn stepper(id: int64, min: int64, max: int64, value: int64) -> string {
+    cmd("stepper", ints4(id, min, max, value))
+}
+
+// A progress bar from 0 to max; value -1 makes it indeterminate.
+fn progress(id: int64, max: int64, value: int64) -> string {
+    cmd("progress", ints3(id, max, value))
+}
+
+// A spinning progress indicator.
+fn spinner(id: int64) -> string {
+    cmd("spinner", framed_int(id))
+}
+
+// A pop-up menu of items; sends :selected with the index and the title.
+fn dropdown(id: int64, items_text: string, selected: int64) -> string {
+    id_items_selected("dropdown", id, items_text, selected)
+}
+
+// A text field with a list of items; sends :changed when typed in, :selected when an item is
+// picked.
+fn combo_box(id: int64, items_text: string, text: string) -> string {
+    cmd("combo_box", join3(framed_int(id), framed(items_text), framed(text)))
+}
+
+// Segments of which one is selected; sends :selected with the index and the title.
+fn segmented(id: int64, items_text: string, selected: int64) -> string {
+    id_items_selected("segmented", id, items_text, selected)
+}
+
+fn mode_text(mode: atom) -> string {
+    case mode of {
+        :date -> "date";
+        :time -> "time";
+        :date_time -> "date_time";
+        _: atom -> ""
+    }
+}
+
+// A date picker set to seconds since 1970 UTC; mode is :date, :time or :date_time (another atom
+// makes the command fail with :bad_request). Sends :changed with the seconds.
+fn date_picker(id: int64, seconds: int64, mode: atom) -> string {
+    cmd("date_picker", join3(framed_int(id), framed_int(seconds), framed(mode_text(mode))))
+}
+
+// A colour well; sends :changed with the colour.
+fn color_well(id: int64, color: int64) -> string {
+    id_int("color_well", id, color)
+}
+
+// An image from a file, scaled down to fit; :not_found when the file is not an image.
+fn image(id: int64, path: string) -> string {
+    id_text("image", id, path)
+}
+
+// An image of width x height pixels: rgba holds width * height * 4 bytes, row after row from the
+// top, alpha not premultiplied.
+fn image_pixels(id: int64, width: int64, height: int64, rgba_bytes: string) -> string {
+    cmd("image_pixels", concat(ints3(id, width, height), framed(rgba_bytes)))
+}
+
+// A list of items, one column; sends :selected (index, text) and :activated on a double click.
+fn list(id: int64, items_text: string, selected: int64) -> string {
+    id_items_selected("list", id, items_text, selected)
+}
+
+// A table with a header: columns is items text, rows is rows joined with items, each made with
+// cells. Sends :selected and :activated with the row and its first cell.
+fn table(id: int64, columns: string, rows: string) -> string {
+    cmd("table", join3(framed_int(id), framed(columns), framed(rows)))
+}
+
+// A surface to draw on with draw, width x height points, origin top left. Sends mouse, key and
+// scroll events.
+fn canvas(id: int64, width: int64, height: int64) -> string {
+    cmd("canvas", ints3(id, width, height))
+}
+
+// The element link: a blue underlined text that opens url when clicked, and sends :clicked.
+// (link is an actor intrinsic and cannot name a function.)
+fn hyperlink(id: int64, text: string, url: string) -> string {
+    cmd("link", join3(framed_int(id), framed(text), framed(url)))
+}
+
+// ---- changing widgets -----------------------------------------------------------------------
+
+// The text of a label, button, check box, field, text area, combo box, link, menu item, or the
+// title of a group or window. Changes like this one send no event.
+fn set_text(id: int64, text: string) -> string {
+    id_text("set_text", id, text)
+}
+
+// The value of a slider, stepper, progress, check box, switch (0/1), the selected index of a
+// radio group, dropdown, segmented, list, table or tabs, a date picker's seconds, a colour well's
+// colour.
+fn set_value(id: int64, value: int64) -> string {
+    id_int("set_value", id, value)
+}
+
+// New items for a radio group, dropdown, combo box, segmented, list, or new rows for a table.
+fn set_items(id: int64, items_text: string) -> string {
+    id_text("set_items", id, items_text)
+}
+
+// Whether a control or menu item can be used.
+fn set_enabled(id: int64, on: boolean) -> string {
+    id_flag("set_enabled", id, on)
+}
+
+// Whether a widget is shown; a hidden one takes no room in a column or row.
+fn set_visible(id: int64, on: boolean) -> string {
+    id_flag("set_visible", id, on)
+}
+
+// The help tag shown when the pointer rests on a widget.
+fn set_tooltip(id: int64, text: string) -> string {
+    id_text("set_tooltip", id, text)
+}
+
+// A fixed size in points; -1 leaves that side free. For a window: its content size.
+fn set_size(id: int64, width: int64, height: int64) -> string {
+    cmd("set_size", ints3(id, width, height))
+}
+
+// The system font at size points (0 for the usual size), bold or not.
+fn set_font(id: int64, size: int64, bold: boolean) -> string {
+    cmd("set_font", concat(ints2(id, size), framed_flag(bold)))
+}
+
+// The text colour of a label or field; the background of a canvas, column, row, padded or group.
+fn set_color(id: int64, color: int64) -> string {
+    id_int("set_color", id, color)
+}
+
+// Whether a text field or text area can be edited.
+fn set_editable(id: int64, on: boolean) -> string {
+    id_flag("set_editable", id, on)
+}
+
+// A new file for an image.
+fn set_image(id: int64, path: string) -> string {
+    id_text("set_image", id, path)
+}
+
+// New pixels for an image_pixels.
+fn set_pixels(id: int64, width: int64, height: int64, rgba_bytes: string) -> string {
+    cmd("set_pixels", concat(ints3(id, width, height), framed(rgba_bytes)))
+}
+
+// Puts the keyboard focus on a control.
+fn focus(id: int64) -> string {
+    cmd("focus", framed_int(id))
+}
+
+// Adds one element to a column, row, grid, split or tabs (a tab), or replaces the child of a
+// scroll or group.
+fn append(parent: int64, element: string) -> string {
+    cmd("append", concat(framed_int(parent), element))
+}
+
+// Removes a widget, window, timer or menu item, and frees its ids and those inside it.
+fn remove(id: int64) -> string {
+    cmd("remove", framed_int(id))
+}
+
+// Removes every child of a column, row, grid, tabs or split.
+fn clear(id: int64) -> string {
+    cmd("clear", framed_int(id))
+}
+
+// Replaces what a canvas shows with drawing ops, one or several joined.
+fn draw(id: int64, ops: string) -> string {
+    cmd("draw", concat(framed_int(id), framed(ops)))
+}
+
+// Clicks a button, check box, switch, link or menu item as the user would, so it sends its
+// event. For tests.
+fn click(id: int64) -> string {
+    cmd("click", framed_int(id))
+}
+
+// Answers the open alert id as if button (counting from 0) were pressed, and sends the same
+// :answered event. For tests.
+fn answer(id: int64, button: int64) -> string {
+    cmd("answer", join2(framed_int(id), framed_int(button)))
+}
+
+// Closes the open Open or Save panel id as if paths (one to a line; "" to cancel) were chosen,
+// and sends the same :chosen event. For tests.
+fn choose(id: int64, paths: string) -> string {
+    cmd("choose", join2(framed_int(id), framed(paths)))
+}
+
+// ---- the application ------------------------------------------------------------------------
+
+// The program's menus, made with menu, between the Edit and Window menus.
+fn menu_bar(menus: string) -> string {
+    cmd("menu_bar", framed(menus))
+}
+
+// The right-click menu of a widget; "" removes it.
+fn context_menu(id: int64, entries: string) -> string {
+    cmd("context_menu", concat(framed_int(id), framed(entries)))
+}
+
+fn style_text(style: atom) -> string {
+    case style of {
+        :info -> "info";
+        :warning -> "warning";
+        :critical -> "critical";
+        _: atom -> ""
+    }
+}
+
+// An alert; style is :info, :warning or :critical (another atom makes the command fail with
+// :bad_request). buttons is items text, the first being the default; "" is one OK button. window
+// 0 makes it app-modal, else it is a sheet on that window. It sends :answered with the button's
+// index and title.
+fn alert(id: int64, style: atom, title: string, message: string, buttons: string, window: int64) -> string {
+    cmd("alert", join6(framed_int(id), framed(style_text(style)), framed(title), framed(message), framed(buttons), framed_int(window)))
+}
+
+// An Open panel. extensions is items text ("" for any file). Sends :chosen with how many were
+// chosen (0 when cancelled) and the paths, '\n' between (see split_lines).
+fn open_panel(id: int64, title: string, extensions: string, multiple: boolean, directories: boolean) -> string {
+    cmd("open_panel", join5(framed_int(id), framed(title), framed(extensions), framed_flag(multiple), framed_flag(directories)))
+}
+
+// A Save panel with a suggested file name. Sends :chosen with value 1 and the path, or 0.
+fn save_panel(id: int64, title: string, name: string) -> string {
+    cmd("save_panel", join3(framed_int(id), framed(title), framed(name)))
+}
+
+// Sends :timer every interval_ms milliseconds (1 to 86400000), or once when repeat is false.
+// remove stops it.
+fn timer(id: int64, interval_ms: int64, repeat: boolean) -> string {
+    cmd("timer", concat(ints2(id, interval_ms), framed_flag(repeat)))
+}
+
+// Puts text on the clipboard.
+fn set_clipboard(text: string) -> string {
+    cmd("set_clipboard", framed(text))
+}
+
+// Opens a URL in its application.
+fn open_url(url: string) -> string {
+    cmd("open_url", framed(url))
+}
+
+// The alert sound.
+fn beep() -> string {
+    cmd("beep", "")
+}
+
+// The name in the application menu (About, Hide, Quit <name>).
+fn set_app_name(name: string) -> string {
+    cmd("set_app_name", framed(name))
+}
+
+// Saves a window's content, or any widget, as a PNG file.
+fn snapshot(id: int64, path: string) -> string {
+    id_text("snapshot", id, path)
+}
+
+// ---- menu entries ---------------------------------------------------------------------------
+
+// A submenu of entries.
+fn menu(title: string, entries: string) -> string {
+    cmd("menu", concat(framed(title), framed(entries)))
+}
+
+// A menu item; sends :clicked. shortcut is "" or one character for Cmd+key (an upper-case letter
+// adds Shift).
+fn menu_item(id: int64, title: string, shortcut: string) -> string {
+    cmd("menu_item", join3(framed_int(id), framed(title), framed(shortcut)))
+}
+
+// A line between menu items.
+fn menu_separator() -> string {
+    cmd("menu_separator", "")
+}
+
+// ---- drawing ops ----------------------------------------------------------------------------
+
+// The drawing op clear: fills the whole canvas with a colour. (clear is the command that empties
+// a container.)
+fn clear_to(color: int64) -> string {
+    cmd("clear", framed_int(color))
+}
+
+// A filled rectangle; (x, y) is its top left corner.
+fn fill_rect(x: int64, y: int64, w: int64, h: int64, color: int64) -> string {
+    cmd("fill_rect", concat(ints4(x, y, w, h), framed_int(color)))
+}
+
+// The outline of a rectangle, line_width points wide.
+fn stroke_rect(x: int64, y: int64, w: int64, h: int64, line_width: int64, color: int64) -> string {
+    cmd("stroke_rect", concat(ints4(x, y, w, h), ints2(line_width, color)))
+}
+
+// A filled rectangle with corners of radius points.
+fn fill_round_rect(x: int64, y: int64, w: int64, h: int64, radius: int64, color: int64) -> string {
+    cmd("fill_round_rect", concat(ints4(x, y, w, h), ints2(radius, color)))
+}
+
+// A filled oval in the rectangle.
+fn fill_oval(x: int64, y: int64, w: int64, h: int64, color: int64) -> string {
+    cmd("fill_oval", concat(ints4(x, y, w, h), framed_int(color)))
+}
+
+// The outline of an oval in the rectangle.
+fn stroke_oval(x: int64, y: int64, w: int64, h: int64, line_width: int64, color: int64) -> string {
+    cmd("stroke_oval", concat(ints4(x, y, w, h), ints2(line_width, color)))
+}
+
+// A straight line from (x1, y1) to (x2, y2).
+fn line(x1: int64, y1: int64, x2: int64, y2: int64, line_width: int64, color: int64) -> string {
+    cmd("line", concat(ints4(x1, y1, x2, y2), ints2(line_width, color)))
+}
+
+// A filled polygon of at least 3 points, made with point or points.
+fn polygon(pts: string, color: int64) -> string {
+    cmd("polygon", concat(framed(pts), framed_int(color)))
+}
+
+// Lines through at least 2 points, with round joins.
+fn polyline(pts: string, line_width: int64, color: int64) -> string {
+    cmd("polyline", concat(framed(pts), ints2(line_width, color)))
+}
+
+// Text in the system font at size points; (x, y) is its top left.
+fn text(x: int64, y: int64, size: int64, color: int64, s: string) -> string {
+    cmd("text", concat(ints4(x, y, size, color), framed(s)))
+}
+
+// A bitmap of src_width x src_height pixels (rgba as for image_pixels) drawn into the rectangle,
+// scaled without smoothing.
+fn pixels(x: int64, y: int64, w: int64, h: int64, src_width: int64, src_height: int64, rgba_bytes: string) -> string {
+    cmd("pixels", join3(ints4(x, y, w, h), ints2(src_width, src_height), framed(rgba_bytes)))
+}
+
+// One point of a polygon or polyline; join several.
+fn point(x: int64, y: int64) -> string {
+    ints2(x, y)
+}
+
+// The points of a polygon or polyline from a list x0, y0, x1, y1 ...
+fn points(xs: List[int64, mem(normal)]) -> string {
+    case xs of {
+        []: List[int64, mem(normal)] -> "";
+        [h: int64, t: List[int64, mem(normal)]] -> concat(framed_int(h), points(t))
+    }
+}
+
+// ---- reading fields -------------------------------------------------------------------------
+
+fn is_digit(b: int64) -> boolean {
+    b >= 48 and b <= 57
+}
+
+// The decimal length at s[pos..] up to its ':', and where the bytes start; (-1, -1) when malformed.
+fn length_at(s: string, pos: int64, n: int64, acc: int64, digits: int64) -> (int64, int64) {
+    case pos >= n of {
+        true -> (0 - 1, 0 - 1);
+        false -> {
+            b: int64 <- at(s, pos);
+            case b == 58 of {
+                true -> case digits == 0 of {
+                    true -> (0 - 1, 0 - 1);
+                    false -> (acc, pos + 1)
+                };
+                false -> case is_digit(b) and digits < 18 of {
+                    true -> length_at(s, pos + 1, n, acc * 10 + (b - 48), digits + 1);
+                    false -> (0 - 1, 0 - 1)
+                }
+            }
+        }
+    }
+}
+
+// The field at pos and the position after it; ("", -1) when the field is malformed or cut short.
+fn field(s: string, pos: int64) -> (string, int64) {
+    n: int64 <- length_bytes(s);
+    case pos < 0 of {
+        true -> ("", 0 - 1);
+        false -> {
+            lp: (int64, int64) <- length_at(s, pos, n, 0, 0);
+            (len: int64, start: int64) <- lp;
+            case len < 0 or start + len > n of {
+                true -> ("", 0 - 1);
+                false -> (slice(s, start, start + len), start + len)
+            }
+        }
+    }
+}
+
+fn digits_value(s: string, i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            b: int64 <- at(s, i);
+            case is_digit(b) of {
+                true -> digits_value(s, i + 1, n, acc * 10 + (b - 48));
+                false -> acc
+            }
+        }
+    }
+}
+
+// A decimal field as int64 (an optional leading '-'); 0 for an empty field.
+fn to_int(s: string) -> int64 {
+    n: int64 <- length_bytes(s);
+    case n == 0 of {
+        true -> 0;
+        false -> case at(s, 0) == 45 of {
+            true -> 0 - digits_value(s, 1, n, 0);
+            false -> digits_value(s, 0, n, 0)
+        }
+    }
+}
+
+// The integer field at pos and the position after it.
+fn int_field(s: string, pos: int64) -> (int64, int64) {
+    f: (string, int64) <- field(s, pos);
+    (t: string, next: int64) <- f;
+    (to_int(t), next)
+}
+
+// The n-th field of info as text; "" when there is none.
+fn info_text(info: string, pos: int64, n: int64) -> string {
+    f: (string, int64) <- field(info, pos);
+    (t: string, next: int64) <- f;
+    case n == 0 or next < 0 of {
+        true -> t;
+        false -> info_text(info, next, n - 1)
+    }
+}
+
+// The n-th field of info as a number; 0 when there is none.
+fn info_int(info: string, n: int64) -> int64 {
+    to_int(info_text(info, 0, n))
+}
+
+// ---- replies --------------------------------------------------------------------------------
+
+fn op_name(code: int64) -> atom {
+    case code of {
+        1 -> :apply;
+        2 -> :wait_event;
+        3 -> :get;
+        4 -> :screen;
+        5 -> :clipboard;
+        6 -> :post_event;
+        _: int64 -> :unknown
+    }
+}
+
+fn error_name(code: int64) -> atom {
+    case code of {
+        0 -> :none;
+        1 -> :no_display;
+        2 -> :bad_request;
+        3 -> :unknown_id;
+        4 -> :duplicate_id;
+        5 -> :wrong_kind;
+        6 -> :out_of_range;
+        7 -> :io_error;
+        8 -> :timeout;
+        9 -> :out_of_memory;
+        10 -> :not_found;
+        _: int64 -> :bad_reply
+    }
+}
+
+fn bad_reply() -> { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string } {
+    { id: 0 - 1, op: :unknown, ok: false, error: :bad_reply, value: 0, error_text: "malformed reply", info: "", data: "" }
+}
+
+// The parts of a re-created reply. error is :none when ok, else one of :no_display,
+// :bad_request, :unknown_id, :duplicate_id, :wrong_kind, :out_of_range, :io_error, :timeout,
+// :out_of_memory, :not_found. One that does not decode gives id -1, ok false and error :bad_reply.
+fn decode(raw: string) -> { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string } {
+    f1: (int64, int64) <- int_field(raw, 0);
+    (id: int64, p1: int64) <- f1;
+    f2: (int64, int64) <- int_field(raw, p1);
+    (op: int64, p2: int64) <- f2;
+    f3: (int64, int64) <- int_field(raw, p2);
+    (err: int64, p3: int64) <- f3;
+    f4: (int64, int64) <- int_field(raw, p3);
+    (value: int64, p4: int64) <- f4;
+    f5: (string, int64) <- field(raw, p4);
+    (err_text: string, p5: int64) <- f5;
+    f6: (string, int64) <- field(raw, p5);
+    (info: string, p6: int64) <- f6;
+    case p6 < 0 of {
+        true -> bad_reply();
+        false -> {
+            id: id,
+            op: op_name(op),
+            ok: err == 0,
+            error: error_name(err),
+            value: value,
+            error_text: err_text,
+            info: info,
+            data: slice(raw, p6, length_bytes(raw))
+        }
+    }
+}
+
+fn event_kind(code: int64) -> atom {
+    case code of {
+        1 -> :clicked;
+        2 -> :toggled;
+        3 -> :changed;
+        4 -> :submitted;
+        5 -> :selected;
+        6 -> :activated;
+        7 -> :closed;
+        8 -> :resized;
+        9 -> :mouse_down;
+        10 -> :mouse_up;
+        11 -> :mouse_moved;
+        12 -> :mouse_dragged;
+        13 -> :scrolled;
+        14 -> :key_down;
+        15 -> :key_up;
+        16 -> :timer;
+        17 -> :answered;
+        18 -> :chosen;
+        19 -> :quit;
+        20 -> :user;
+        _: int64 -> :unknown
+    }
+}
+
+// The info of a :wait_event reply. kind is :clicked, :toggled, :changed, :submitted, :selected,
+// :activated, :closed, :resized, :mouse_down, :mouse_up, :mouse_moved, :mouse_dragged, :scrolled,
+// :key_down, :key_up, :timer, :answered, :chosen, :quit or :user (:unknown for another code);
+// widget is the id it concerns. What value, x, y, key and text hold depends on the kind; fields
+// it does not use are 0 or "".
+fn event_of(info: string) -> { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string } {
+    {
+        kind: event_kind(info_int(info, 0)),
+        widget: info_int(info, 1),
+        value: info_int(info, 2),
+        x: info_int(info, 3),
+        y: info_int(info, 4),
+        key: info_int(info, 5),
+        modifiers: info_int(info, 6),
+        text: info_text(info, 0, 7)
+    }
+}
+
+// The info of a :get reply. kind is the name of the element it was made with ("button",
+// "window", "menu_item", "timer" ...); x, y, width and height its frame in its window's content
+// (for a window: its place on the screen and its content size); count its items, rows or children.
+fn state_of(info: string) -> { kind: string, text: string, value: int64, enabled: boolean, visible: boolean, x: int64, y: int64, width: int64, height: int64, count: int64 } {
+    {
+        kind: info_text(info, 0, 0),
+        text: info_text(info, 0, 1),
+        value: info_int(info, 2),
+        enabled: info_int(info, 3) == 1,
+        visible: info_int(info, 4) == 1,
+        x: info_int(info, 5),
+        y: info_int(info, 6),
+        width: info_int(info, 7),
+        height: info_int(info, 8),
+        count: info_int(info, 9)
+    }
+}
+
+// The info of a :screen reply: the main screen's size in points, its backing scale x 100 (200 on
+// Retina), whether the appearance is dark, and how many events were dropped because the queue
+// was full.
+fn screen_of(info: string) -> { width: int64, height: int64, scale_percent: int64, dark: boolean, dropped_events: int64 } {
+    {
+        width: info_int(info, 0),
+        height: info_int(info, 1),
+        scale_percent: info_int(info, 2),
+        dark: info_int(info, 3) == 1,
+        dropped_events: info_int(info, 4)
+    }
+}
+
+// Which command a failed :apply stopped at, counting from 1; 0 when it was not one.
+fn failed_command(info: string) -> int64 {
+    info_int(info, 0)
+}
+
+// ---- modifiers and keys ---------------------------------------------------------------------
+
+fn bit_set(m: int64, weight: int64) -> boolean {
+    m >= 0 and (m / weight) % 2 == 1
+}
+
+// Whether a modifier key was down during the event.
+fn has_shift(modifiers: int64) -> boolean {
+    bit_set(modifiers, 1)
+}
+
+fn has_control(modifiers: int64) -> boolean {
+    bit_set(modifiers, 2)
+}
+
+fn has_option(modifiers: int64) -> boolean {
+    bit_set(modifiers, 4)
+}
+
+fn has_command(modifiers: int64) -> boolean {
+    bit_set(modifiers, 8)
+}
+
+fn has_caps_lock(modifiers: int64) -> boolean {
+    bit_set(modifiers, 16)
+}
+
+// macOS virtual key codes, as :key_down and :key_up give them.
+fn key_return() -> int64 {
+    36
+}
+
+fn key_tab() -> int64 {
+    48
+}
+
+fn key_space() -> int64 {
+    49
+}
+
+// The delete key above Return (backspace).
+fn key_delete() -> int64 {
+    51
+}
+
+fn key_escape() -> int64 {
+    53
+}
+
+fn key_forward_delete() -> int64 {
+    117
+}
+
+fn key_home() -> int64 {
+    115
+}
+
+fn key_end() -> int64 {
+    119
+}
+
+fn key_page_up() -> int64 {
+    116
+}
+
+fn key_page_down() -> int64 {
+    121
+}
+
+fn key_left() -> int64 {
+    123
+}
+
+fn key_right() -> int64 {
+    124
+}
+
+fn key_down() -> int64 {
+    125
+}
+
+fn key_up() -> int64 {
+    126
+}

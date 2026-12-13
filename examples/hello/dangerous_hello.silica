@@ -1,0 +1,282 @@
+// hello: the smallest complete program with extension-gui, as a tutorial.
+//
+// A window asks for your name. Type it and click Greet (or press Return): the window greets you
+// and counts the greetings. Close the window, or choose Quit from the menu, to end the program.
+//
+//   silica install gui && silica run .
+//   silica run . -- --self-test      # drives itself, checks the result, exits 2 (:ok)
+//
+// Read it from the top: the interface, then the events, then the replies, then main.
+//
+// The module's name starts with dangerous_ because it uses dangerous_gui, the module that talks to
+// AppKit through C (a module that uses a dangerous_ module must say so in its own name).
+module dangerous_hello;
+
+use gui;
+use dangerous_gui;
+
+// ---- the interface --------------------------------------------------------------------------
+//
+// Every widget we want to talk to later gets an id of our choosing (any int64 above 0). Id 0 makes
+// a widget we never refer to again, such as a fixed caption or a column used only for layout.
+
+fn window_id() -> int64 { 1 }
+fn name_field() -> int64 { 2 }
+fn greet_button() -> int64 { 3 }
+fn greeting_label() -> int64 { 4 }
+fn counter_label() -> int64 { 5 }
+
+// The whole window, as one string. Each gui@ builder returns a command or an element as a string;
+// containers take their children joined one after the other (join2, join3 ... or concat). Nothing
+// appears until the string is sent with gui@apply.
+fn interface() -> string {
+    gui@window(window_id(), "Hello", 380, 150,
+        gui@padded(20, gui@column(0, 10, gui@join4(
+            gui@label(0, "What is your name?"),
+            gui@row(0, 8, gui@join2(
+                gui@text_field(name_field(), "", "Your name"),
+                gui@button(greet_button(), "Greet"))),
+            gui@label(greeting_label(), "Nobody greeted yet."),
+            gui@label(counter_label(), "Greetings so far: 0")))))
+}
+
+// ---- requests and their ids -----------------------------------------------------------------
+//
+// Every request carries an id of ours, and its reply carries it back, so the reply handler knows
+// what it answers. These are request ids, a separate thing from the widget ids above.
+
+fn built() -> int64 { 10 }       // the reply to the apply that made the window
+fn changed() -> int64 { 1 }      // the reply to any later apply
+fn event() -> int64 { 2 }        // the reply to wait_event: one event
+fn name_read() -> int64 { 3 }    // the reply to get(name_field): what was typed
+fn check_greeting() -> int64 { 4 } // self-test only: get(greeting_label)
+fn check_counter() -> int64 { 5 }  // self-test only: get(counter_label)
+
+// The actor's state: whether it is testing itself, and how many greetings so far. Silica has no
+// record update syntax, so a small function makes a new state.
+fn state(test: boolean, count: int64) -> { test: boolean, count: int64 } {
+    { test: test, count: count }
+}
+
+// Ends the program with an exit code: 2 is :ok, 1 a failure.
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn fail(why: string) -> boolean {
+    _: atom <- say(concat("hello: ", why));
+    finish(1)
+}
+
+// Asks for the next event. There is always exactly one wait_event outstanding: we send the next
+// one each time an event has been handled. The user has all the time in the world (-1 waits for
+// ever); the self-test does not, so there an event that does not come within 5 s is a failure.
+fn next_event(me: actor_ref, s: { test: boolean, count: int64 }) -> boolean {
+    case s.test of {
+        true -> gui@wait_event(me, event(), 5000);
+        false -> gui@wait_event(me, event(), 0 - 1)
+    }
+}
+
+// ---- greeting -------------------------------------------------------------------------------
+
+fn greeting(name: string) -> string {
+    case name == "" of {
+        true -> "Hello, stranger!";
+        false -> concat(concat("Hello, ", name), "!")
+    }
+}
+
+// Changes two labels in one apply, then counts. Changes made by the program send no events.
+fn greet(name: string, me: actor_ref, s: { test: boolean, count: int64 }) -> { test: boolean, count: int64 } {
+    count: int64 <- s.count + 1;
+    _: boolean <- gui@apply(me, changed(), gui@join2(
+        gui@set_text(greeting_label(), greeting(name)),
+        gui@set_text(counter_label(), concat("Greetings so far: ", gui@decimal(count)))));
+    // The self-test reads the label back. The get goes to the same worker as the apply above,
+    // after it, so it sees the new text.
+    _: boolean <- case s.test of {
+        true -> gui@get(me, check_greeting(), greeting_label());
+        false -> true
+    };
+    state(s.test, count)
+}
+
+// ---- events ---------------------------------------------------------------------------------
+//
+// An event says what happened (kind) and to which widget. The button only says it was clicked,
+// so we ask the text field what it holds and greet when that reply comes. Return in the field
+// sends :submitted with the text already in it.
+
+fn on_event(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { test: boolean, count: int64 }) -> { test: boolean, count: int64 } {
+    case e.kind of {
+        :clicked -> {
+            _: boolean <- gui@get(me, name_read(), name_field());
+            _: boolean <- next_event(me, s);
+            s
+        };
+        :submitted -> {
+            s2: { test: boolean, count: int64 } <- greet(e.text, me, s);
+            _: boolean <- next_event(me, s2);
+            s2
+        };
+        // The red close button, or Quit in the application menu (Cmd-Q): the program decides to end.
+        :closed -> {
+            _: boolean <- finish(2);
+            s
+        };
+        :quit -> {
+            _: boolean <- finish(2);
+            s
+        };
+        // Anything else (the window being resized, say): just wait for the next one.
+        _: atom -> {
+            _: boolean <- next_event(me, s);
+            s
+        }
+    }
+}
+
+// ---- the self-test --------------------------------------------------------------------------
+//
+// It types a name with set_text and clicks the button with click, which sends the same :clicked
+// event a real click does. Then it reads the labels back with get: Ada, then Grace, then the
+// counter must say 2.
+
+fn type_and_click(name: string, me: actor_ref) -> boolean {
+    gui@apply(me, changed(), gui@join2(gui@set_text(name_field(), name), gui@click(greet_button())))
+}
+
+fn checked_greeting(text: string, me: actor_ref, s: { test: boolean, count: int64 }) -> boolean {
+    case s.count of {
+        1 -> case text == "Hello, Ada!" of {
+            true -> type_and_click("Grace", me);
+            false -> fail(concat("first greeting reads ", text))
+        };
+        _: int64 -> case text == "Hello, Grace!" of {
+            true -> gui@get(me, check_counter(), counter_label());
+            false -> fail(concat("second greeting reads ", text))
+        }
+    }
+}
+
+fn checked_counter(text: string) -> boolean {
+    case text == "Greetings so far: 2" of {
+        true -> {
+            _: atom <- say("hello: self-test passed");
+            finish(2)
+        };
+        false -> fail(concat("counter reads ", text))
+    }
+}
+
+// ---- replies --------------------------------------------------------------------------------
+
+fn on_reply(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { test: boolean, count: int64 }) -> { test: boolean, count: int64 } {
+    case r.ok of {
+        // A request failed: :no_display without a window server, :timeout in the self-test ...
+        false -> {
+            _: boolean <- fail(concat(concat(concat("request failed: ", atom_name(r.error)), " "), r.error_text));
+            s
+        };
+        true -> case r.id of {
+            // The window is up: start listening, and in the self-test, act.
+            10 -> {
+                _: boolean <- next_event(me, s);
+                _: boolean <- case s.test of {
+                    true -> type_and_click("Ada", me);
+                    false -> true
+                };
+                s
+            };
+            2 -> on_event(gui@event_of(r.info), me, s);
+            3 -> greet(gui@state_of(r.info).text, me, s);
+            4 -> {
+                _: boolean <- checked_greeting(gui@state_of(r.info).text, me, s);
+                s
+            };
+            5 -> {
+                _: boolean <- checked_counter(gui@state_of(r.info).text);
+                s
+            };
+            _: int64 -> s
+        }
+    }
+}
+
+// Replies come as (:gui_reply, raw). raw comes from C, so Silica marks it external-danger-touched:
+// it must be re-created (checked and copied) in the handler that receives it before anything
+// reads it. Then gui@decode splits it into id, ok, error, value, info and data.
+fn client(msg: (:gui_reply, string), s: { test: boolean, count: int64 }) -> (:no_reply, { test: boolean, count: int64 }) {
+    case msg of {
+        (:gui_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1048576 });
+                s2: { test: boolean, count: int64 } <- case rc of {
+                    (:ok, text: string) -> on_reply(gui@decode(text), me, s);
+                    (:rejected, _why: atom) -> {
+                        _: boolean <- fail("a reply could not be re-created");
+                        s
+                    }
+                }
+            produces
+                pure (:no_reply, s2)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+// A program that spawns dangerous workers must have a failure reporter (it hears of any actor
+// that fails) and say how much of a failed actor's memory to dump (none).
+fn reporter(report: string, st: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, st)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn wants_self_test(args: List[string, mem(normal)]) -> boolean {
+    case args of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, t: List[string, mem(normal)]] -> h == "--self-test" or wants_self_test(t)
+    }
+}
+
+// main spawns the reporter, the two gui workers (one for commands, one that waits for events, so
+// waiting never holds up a command) and our client actor, sends the window, and waits for exit.
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        args: List[string, mem(normal)] <- program_args();
+        test: boolean <- wants_self_test(args);
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _e: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_events, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        me: actor_ref <- spawn(state(test, 0), client, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- gui@apply(me, built(), interface());
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
