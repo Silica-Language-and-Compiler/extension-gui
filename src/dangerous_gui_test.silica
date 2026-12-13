@@ -1,0 +1,369 @@
+// End-to-end tests for dangerous_gui and gui together, on the real C wrapper: they open a window
+// on this Mac's screen, change and read its widgets, drive it with click and post_event, check
+// the error replies, and close it. Run with `silica test src` from a logged-in session; it takes
+// a second or two.
+//
+// The client asks for one step at a time: the request id is the step's number, so each reply
+// says which step it answers. An event step waits at most three seconds (an event that does not
+// come fails the test with :timeout); events the test did not cause, such as :resized or the
+// mouse passing over the canvas, are skipped by asking again for the same step.
+//
+// It writes one file, a PNG in /tmp with the time in its name.
+module dangerous_gui_test;
+
+use gui;
+use dangerous_gui;
+
+fn check(name: string, ok: boolean) -> boolean {
+    case ok of {
+        true -> true;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- print("FAIL ");
+                _: atom <- println(name)
+            produces
+                pure false
+            end
+        }
+    }
+}
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+// ---- the window -----------------------------------------------------------------------------
+
+// 2 x 2 pixels: red, green, blue, white.
+fn four_pixels() -> string {
+    "\xff\x00\x00\xff\x00\xff\x00\xff\x00\x00\xff\xff\xff\xff\xff\xff"
+}
+
+fn first_controls() -> string {
+    gui@join8(gui@label(2, "Label"), gui@button(3, "Button"), gui@checkbox(4, "Check", false), gui@switch(5, false),
+        gui@radio_group(6, "One\nTwo", 0), gui@text_field(7, "", "Text"), gui@secure_field(8, "Secret"), gui@search_field(9, "Search"))
+}
+
+fn second_controls() -> string {
+    gui@join8(gui@text_area(10, "Area"), gui@slider(11, 0, 100, 10), gui@stepper(12, 0, 10, 5), gui@progress(13, 100, 30),
+        gui@spinner(14), gui@dropdown(15, "A\nB\nC", 0), gui@combo_box(16, "X\nY", "X"), gui@segmented(17, "L\nM\nR", 1))
+}
+
+fn third_controls() -> string {
+    gui@join8(gui@date_picker(18, 1577836800, :date), gui@color_well(19, gui@red()), gui@image_pixels(20, 2, 2, four_pixels()),
+        gui@list(21, "p\nq", 0 - 1), gui@table(22, "Name\nSize", "a\t1\nb\t2"), gui@canvas(23, 120, 80),
+        gui@hyperlink(24, "Silica", "https://example.com"), gui@label(0, "anonymous"))
+}
+
+fn containers() -> string {
+    gui@join5(gui@group(25, "Group", gui@row(0, 4, gui@join2(gui@label(0, "in"), gui@button(0, "anon")))),
+        gui@tabs(26, gui@join2(gui@tab("One", gui@label(0, "one")), gui@tab("Two", gui@label(0, "two")))),
+        gui@scroll(27, gui@column(0, 2, gui@join3(gui@label(0, "s1"), gui@label(0, "s2"), gui@label(0, "s3")))),
+        gui@separator(),
+        gui@split(28, true, gui@join2(gui@label(0, "left"), gui@label(0, "right"))))
+}
+
+fn content() -> string {
+    gui@padded(12, gui@column(30, 8, gui@join3(
+        gui@grid(31, 4, 8, gui@join3(first_controls(), second_controls(), third_controls())),
+        gui@row(32, 8, containers()),
+        gui@spacer())))
+}
+
+// Three commands: the window, the menu bar and a context menu.
+fn build() -> string {
+    gui@join3(gui@window(1, "dangerous_gui_test", 900, 600, content()),
+        gui@menu_bar(gui@menu("Test", gui@join2(gui@menu_item(40, "Item", "t"), gui@menu_separator()))),
+        gui@context_menu(23, gui@menu_item(41, "Context item", "")))
+}
+
+fn changes() -> string {
+    gui@join4(gui@set_text(7, "hello"), gui@set_value(11, 42), gui@set_items(21, "a\nb\nc"), gui@set_value(21, 1))
+}
+
+fn good_drawing() -> string {
+    gui@join4(gui@clear_to(gui@white()), gui@fill_rect(4, 4, 20, 10, gui@blue()),
+        gui@polyline(gui@join3(gui@point(0, 0), gui@point(60, 40), gui@point(119, 0)), 3, gui@rgb(200, 30, 30)),
+        gui@text(4, 50, 12, gui@black(), "canvas"))
+}
+
+// A polyline needs two points.
+fn bad_drawing() -> string {
+    gui@join2(gui@clear_to(gui@black()), gui@polyline(gui@point(1, 1), 2, gui@black()))
+}
+
+// ---- what is asked --------------------------------------------------------------------------
+
+fn wait(me: actor_ref, step: int64) -> boolean {
+    gui@wait_event(me, step, 3000)
+}
+
+fn ask_first(step: int64, me: actor_ref, path: string) -> boolean {
+    case step of {
+        1 -> gui@apply(me, step, build());
+        2 -> gui@apply(me, step, changes());
+        3 -> gui@get(me, step, 7);
+        4 -> gui@get(me, step, 11);
+        5 -> gui@get(me, step, 21);
+        6 -> gui@get(me, step, 1);
+        7 -> gui@get(me, step, 22);
+        8 -> gui@apply(me, step, gui@click(3));
+        9 -> wait(me, step);
+        10 -> gui@apply(me, step, gui@click(4));
+        11 -> wait(me, step);
+        12 -> gui@get(me, step, 4);
+        13 -> gui@apply(me, step, gui@click(40));
+        14 -> wait(me, step);
+        15 -> gui@apply(me, step, gui@timer(50, 30, false));
+        16 -> wait(me, step);
+        17 -> gui@get(me, step, 50);
+        18 -> gui@post_event(me, step, 7, "seven");
+        19 -> wait(me, step);
+        _: int64 -> gui@get(me, step, 3)
+    }
+}
+
+fn ask_second(step: int64, me: actor_ref, path: string) -> boolean {
+    case step of {
+        21 -> gui@apply(me, step, gui@set_value(999, 1));
+        22 -> gui@apply(me, step, gui@append(30, gui@row(61, 0, gui@button(3, "again"))));
+        23 -> gui@apply(me, step, gui@append(30, gui@label(61, "61 was left free")));
+        24 -> gui@apply(me, step, gui@set_value(2, 1));
+        25 -> gui@apply(me, step, gui@set_value(15, 99));
+        26 -> gui@apply(me, step, gui@join3(gui@set_text(2, "a"), gui@set_text(2, "b"), gui@set_value(2, 5)));
+        27 -> gui@get(me, step, 2);
+        28 -> gui@apply(me, step, gui@draw(23, good_drawing()));
+        29 -> gui@apply(me, step, gui@draw(23, bad_drawing()));
+        30 -> gui@apply(me, step, gui@snapshot(1, path));
+        31 -> gui@apply(me, step, gui@append(30, gui@image(62, path)));
+        32 -> gui@get(me, step, 62);
+        33 -> gui@apply(me, step, gui@set_clipboard("silica gui test \xc3\xa9"));
+        34 -> gui@clipboard(me, step);
+        35 -> gui@screen(me, step);
+        36 -> gui@apply(me, step, gui@close(1));
+        37 -> gui@get(me, step, 1);
+        _: int64 -> gui@get(me, step, 7)
+    }
+}
+
+fn ask(step: int64, me: actor_ref, path: string) -> boolean {
+    case step < 21 of {
+        true -> ask_first(step, me, path);
+        false -> ask_second(step, me, path)
+    }
+}
+
+// ---- what is answered -----------------------------------------------------------------------
+
+fn failed_as(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, error: atom, ran: int64, at: int64) -> boolean {
+    not r.ok and r.error == error and length_bytes(r.error_text) > 0 and r.value == ran and gui@failed_command(r.info) == at
+}
+
+fn applied(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, n: int64) -> boolean {
+    r.ok and r.op == :apply and r.value == n and r.error == :none
+}
+
+fn event_is(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, kind: atom, widget: int64, value: int64) -> boolean {
+    e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string } <- gui@event_of(r.info);
+    r.ok and r.op == :wait_event and e.kind == kind and e.widget == widget and e.value == value
+}
+
+fn user_event(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string } <- gui@event_of(r.info);
+    r.ok and e.kind == :user and e.widget == 0 and e.value == 7 and e.text == "seven"
+}
+
+fn text_is(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, kind: string, text: string) -> boolean {
+    g: { kind: string, text: string, value: int64, enabled: boolean, visible: boolean, x: int64, y: int64, width: int64, height: int64, count: int64 } <- gui@state_of(r.info);
+    r.ok and r.op == :get and g.kind == kind and g.text == text
+}
+
+fn slider_ok(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    g: { kind: string, text: string, value: int64, enabled: boolean, visible: boolean, x: int64, y: int64, width: int64, height: int64, count: int64 } <- gui@state_of(r.info);
+    r.ok and g.kind == "slider" and g.value == 42 and g.enabled and g.visible
+}
+
+fn list_ok(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    g: { kind: string, text: string, value: int64, enabled: boolean, visible: boolean, x: int64, y: int64, width: int64, height: int64, count: int64 } <- gui@state_of(r.info);
+    r.ok and g.kind == "list" and g.value == 1 and g.count == 3
+}
+
+fn window_ok(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    g: { kind: string, text: string, value: int64, enabled: boolean, visible: boolean, x: int64, y: int64, width: int64, height: int64, count: int64 } <- gui@state_of(r.info);
+    r.ok and g.kind == "window" and g.text == "dangerous_gui_test" and g.width >= 900 and g.height >= 600
+}
+
+fn table_ok(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    g: { kind: string, text: string, value: int64, enabled: boolean, visible: boolean, x: int64, y: int64, width: int64, height: int64, count: int64 } <- gui@state_of(r.info);
+    r.ok and g.kind == "table" and g.count == 2 and g.value == 0 - 1 and g.width > 0
+}
+
+fn checked(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    g: { kind: string, text: string, value: int64, enabled: boolean, visible: boolean, x: int64, y: int64, width: int64, height: int64, count: int64 } <- gui@state_of(r.info);
+    r.ok and g.kind == "checkbox" and g.value == 1
+}
+
+fn image_ok(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    g: { kind: string, text: string, value: int64, enabled: boolean, visible: boolean, x: int64, y: int64, width: int64, height: int64, count: int64 } <- gui@state_of(r.info);
+    r.ok and g.kind == "image"
+}
+
+fn screen_ok(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    s: { width: int64, height: int64, scale_percent: int64, dark: boolean, dropped_events: int64 } <- gui@screen_of(r.info);
+    r.ok and r.op == :screen and s.width > 0 and s.height > 0 and s.scale_percent >= 100 and s.dropped_events == 0
+}
+
+fn verify_first(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    case r.id of {
+        1 -> check("build a window of every kind in one apply", applied(r, 3));
+        2 -> check("four changes", applied(r, 4));
+        3 -> check("set_text round trip", text_is(r, "text_field", "hello"));
+        4 -> check("set_value round trip", slider_ok(r));
+        5 -> check("set_items round trip", list_ok(r));
+        6 -> check("get a window", window_ok(r));
+        7 -> check("get a table", table_ok(r));
+        9 -> check("click a button gives :clicked", event_is(r, :clicked, 3, 0));
+        11 -> check("click a checkbox gives :toggled", event_is(r, :toggled, 4, 1));
+        12 -> check("the checkbox is checked", checked(r));
+        14 -> check("click a menu item gives :clicked", event_is(r, :clicked, 40, 0));
+        16 -> check("a one-shot timer fires", event_is(r, :timer, 50, 1));
+        17 -> check("a one-shot timer frees its id", failed_as(r, :unknown_id, 0, 0));
+        19 -> check("post_event gives :user", user_event(r));
+        20 -> check("get a button", text_is(r, "button", "Button"));
+        _: int64 -> check(concat("request ", gui@decimal(r.id)), r.ok and r.error_text == "")
+    }
+}
+
+fn verify_second(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    case r.id of {
+        21 -> check("unknown id", failed_as(r, :unknown_id, 0, 1));
+        22 -> check("duplicate id", failed_as(r, :duplicate_id, 0, 1));
+        23 -> check("a failed creation takes no id", applied(r, 1));
+        24 -> check("wrong kind", failed_as(r, :wrong_kind, 0, 1));
+        25 -> check("out of range", failed_as(r, :out_of_range, 0, 1));
+        26 -> check("failed_command's position", failed_as(r, :wrong_kind, 2, 3));
+        27 -> check("the commands before a failure stay done", text_is(r, "label", "b"));
+        28 -> check("draw", applied(r, 1));
+        29 -> check("a bad drawing", failed_as(r, :bad_request, 0, 1));
+        30 -> check("snapshot", applied(r, 1));
+        31 -> check("the snapshot is an image", applied(r, 1));
+        32 -> check("get the image", image_ok(r));
+        34 -> check("clipboard round trip", r.ok and r.data == "silica gui test \xc3\xa9");
+        35 -> check("screen", screen_ok(r));
+        36 -> check("close", applied(r, 1));
+        37 -> check("a closed window is gone", failed_as(r, :unknown_id, 0, 0));
+        _: int64 -> check(concat("request ", gui@decimal(r.id)), r.ok and r.error_text == "")
+    }
+}
+
+fn verify(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    case r.id < 21 of {
+        true -> verify_first(r);
+        false -> verify_second(r)
+    }
+}
+
+// ---- the client -----------------------------------------------------------------------------
+
+// An event the test did not cause: the window settling, or the user's mouse.
+fn stray(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }) -> boolean {
+    e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string } <- gui@event_of(r.info);
+    k: atom <- e.kind;
+    r.ok and r.op == :wait_event and (k == :resized or k == :mouse_moved or k == :mouse_down or k == :mouse_up or k == :mouse_dragged or k == :scrolled or k == :key_down or k == :key_up or k == :selected)
+}
+
+fn finish(good: boolean) -> boolean {
+    sequence proc[concurrency]
+        code: int64 <- case good of { true -> 2; false -> 1 };
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn go_on(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, good: boolean, path: string) -> boolean {
+    case r.id >= 37 of {
+        true -> {
+            _: atom <- case good of {
+                true -> say("dangerous_gui_test: all good");
+                false -> say("dangerous_gui_test: failures above")
+            };
+            finish(good)
+        };
+        false -> case r.error == :no_display of {
+            true -> {
+                _: atom <- say("dangerous_gui_test: no window server (:no_display); run it from a logged-in session");
+                finish(false)
+            };
+            false -> ask(r.id + 1, me, path)
+        }
+    }
+}
+
+fn next(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { step: int64, good: boolean, path: string }) -> { step: int64, good: boolean, path: string } {
+    case stray(r) of {
+        true -> {
+            _: boolean <- wait(me, r.id);
+            s
+        };
+        false -> {
+            good: boolean <- verify(r) and s.good;
+            _: boolean <- go_on(r, me, good, s.path);
+            { step: r.id + 1, good: good, path: s.path }
+        }
+    }
+}
+
+fn client(msg: (:gui_reply, string), s: { step: int64, good: boolean, path: string }) -> (:no_reply, { step: int64, good: boolean, path: string }) {
+    case msg of {
+        (:gui_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1048576 });
+                s2: { step: int64, good: boolean, path: string } <- case rc of {
+                    (:ok, text: string) -> next(gui@decode(text), me, s);
+                    (:rejected, _why: atom) -> {
+                        _: boolean <- finish(check("recreate", false));
+                        s
+                    }
+                }
+            produces
+                pure (:no_reply, s2)
+            end
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _e: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_events, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        now: int64 <- current_time();
+        path: string <- concat(concat("/tmp/silica-gui-test-", gui@decimal(now)), ".png");
+        s: { step: int64, good: boolean, path: string } <- { step: 1, good: true, path: path };
+        me: actor_ref <- spawn(s, client, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- ask(1, me, path);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

@@ -1,0 +1,439 @@
+// paint: draw on a canvas with the mouse.
+//
+// Press, drag and release on the canvas to draw a stroke (a click alone makes a dot). The colour
+// well picks the pen's colour and the slider its width. Undo takes the last stroke away, Clear all
+// of them; on the canvas, Cmd-Z is Undo and Delete is Clear, and the right-click menu has both.
+//
+//   silica install gui && silica run .
+//   silica run . -- --self-test      # draws, undoes and clears by itself, checks, exits 2 (:ok)
+//
+// The strokes live in the actor's state, each one a polyline drawing op, '\n' between them. After
+// every change the whole display list goes to the canvas again with gui@draw: the canvas keeps it
+// and redraws from it whenever AppKit asks.
+module dangerous_paint;
+
+use gui;
+use dangerous_gui;
+
+fn canvas_id() -> int64 { 2 }
+fn color_id() -> int64 { 3 }
+fn width_slider() -> int64 { 4 }
+fn width_label() -> int64 { 5 }
+fn clear_button() -> int64 { 6 }
+fn undo_button() -> int64 { 7 }
+fn count_label() -> int64 { 8 }
+fn undo_item() -> int64 { 21 }
+fn clear_item() -> int64 { 22 }
+
+fn interface() -> string {
+    gui@join3(
+        gui@window(1, "Paint", 640, 500, gui@padded(12, gui@column(0, 10, gui@join2(
+            gui@row(0, 10, gui@join8(
+                gui@label(0, "Pen"), gui@color_well(color_id(), gui@black()),
+                gui@slider(width_slider(), 1, 30, 4), gui@label(width_label(), "4 pt"),
+                gui@spacer(), gui@label(count_label(), "Strokes: 0"),
+                gui@button(undo_button(), "Undo"), gui@button(clear_button(), "Clear"))),
+            gui@canvas(canvas_id(), 616, 440))))),
+        gui@context_menu(canvas_id(), gui@join2(gui@menu_item(undo_item(), "Undo Stroke", ""), gui@menu_item(clear_item(), "Clear", ""))),
+        gui@draw(canvas_id(), gui@clear_to(gui@white())))
+}
+
+// ---- the state ------------------------------------------------------------------------------
+//
+// strokes: the finished strokes' drawing ops, '\n' between them (an op holds no '\n').
+// current: the points of the stroke being drawn (point fields), npoints how many.
+
+fn mk(test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    { test: test, step: step, strokes: strokes, current: current, npoints: npoints, color: color, width: width }
+}
+
+fn with_strokes(s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }, strokes: string) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    mk(s.test, s.step, strokes, "", 0, s.color, s.width)
+}
+
+fn with_current(s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }, current: string, npoints: int64) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    mk(s.test, s.step, s.strokes, current, npoints, s.color, s.width)
+}
+
+fn with_pen(s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }, color: int64, width: int64) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    mk(s.test, s.step, s.strokes, s.current, s.npoints, color, width)
+}
+
+fn with_step(s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }, step: int64) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    mk(s.test, step, s.strokes, s.current, s.npoints, s.color, s.width)
+}
+
+// ---- strokes as text ------------------------------------------------------------------------
+
+fn byte(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn cut(s: string, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, 0, stop)
+    produces
+        pure out
+    end
+}
+
+fn last_newline(s: string, i: int64) -> int64 {
+    case i < 0 of {
+        true -> 0 - 1;
+        false -> case byte(s, i) == 10 of {
+            true -> i;
+            false -> last_newline(s, i - 1)
+        }
+    }
+}
+
+fn newlines(s: string, i: int64, n: int64) -> int64 {
+    case i < 0 of {
+        true -> n;
+        false -> case byte(s, i) == 10 of {
+            true -> newlines(s, i - 1, n + 1);
+            false -> newlines(s, i - 1, n)
+        }
+    }
+}
+
+fn stroke_count(strokes: string) -> int64 {
+    case strokes == "" of {
+        true -> 0;
+        false -> newlines(strokes, length_bytes(strokes) - 1, 0) + 1
+    }
+}
+
+fn added(strokes: string, op: string) -> string {
+    case strokes == "" of {
+        true -> op;
+        false -> gui@join3(strokes, "\n", op)
+    }
+}
+
+fn without_last(strokes: string) -> string {
+    i: int64 <- last_newline(strokes, length_bytes(strokes) - 1);
+    case i < 0 of {
+        true -> "";
+        false -> cut(strokes, i)
+    }
+}
+
+// The stroke being drawn as an op: a polyline, or a dot while it has one point.
+fn current_op(s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }, x: int64, y: int64) -> string {
+    case s.npoints >= 2 of {
+        true -> gui@polyline(s.current, s.width, s.color);
+        false -> case s.npoints == 1 of {
+            true -> gui@fill_oval(x - s.width / 2, y - s.width / 2, s.width, s.width, s.color);
+            false -> ""
+        }
+    }
+}
+
+// ---- requests -------------------------------------------------------------------------------
+//
+// Request ids: 10 building the window, 1 any other apply, 2 an event, 4 a self-test check.
+
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn fail(why: string) -> boolean {
+    _: atom <- say(concat("paint: ", why));
+    finish(1)
+}
+
+fn next_event(me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> boolean {
+    case s.test of {
+        true -> gui@wait_event(me, 2, 5000);
+        false -> gui@wait_event(me, 2, 0 - 1)
+    }
+}
+
+fn run(me: actor_ref, commands: string) -> boolean {
+    gui@apply(me, 1, commands)
+}
+
+// The whole display list: white, the finished strokes, then the one being drawn.
+fn redraw(me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }, tail: string) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    ops: string <- gui@join3(gui@clear_to(gui@white()), gui@join(gui@split_lines(s.strokes)), tail);
+    _: boolean <- run(me, gui@join2(gui@draw(canvas_id(), ops), gui@set_text(count_label(), concat("Strokes: ", gui@decimal(stroke_count(s.strokes))))));
+    s
+}
+
+// ---- the mouse ------------------------------------------------------------------------------
+
+fn pressed(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    case e.key == 0 of {
+        true -> {
+            s2: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } <- with_current(s, gui@point(e.x, e.y), 1);
+            redraw(me, s2, current_op(s2, e.x, e.y))
+        };
+        false -> s
+    }
+}
+
+fn dragged(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    case s.npoints > 0 of {
+        true -> {
+            s2: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } <- with_current(s, concat(s.current, gui@point(e.x, e.y)), s.npoints + 1);
+            redraw(me, s2, current_op(s2, e.x, e.y))
+        };
+        false -> s
+    }
+}
+
+fn released(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    case s.npoints > 0 of {
+        true -> redraw(me, with_strokes(s, added(s.strokes, current_op(s, e.x, e.y))), "");
+        false -> s
+    }
+}
+
+fn undo(me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    redraw(me, with_strokes(s, without_last(s.strokes)), "")
+}
+
+fn clear_all(me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    redraw(me, with_strokes(s, ""), "")
+}
+
+// ---- the keys and the rest ------------------------------------------------------------------
+
+fn typed(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    case gui@has_command(e.modifiers) and (e.text == "z" or e.text == "Z") of {
+        true -> undo(me, s);
+        false -> case e.key == gui@key_delete() or e.key == gui@key_forward_delete() of {
+            true -> clear_all(me, s);
+            false -> s
+        }
+    }
+}
+
+fn clicked(widget: int64, me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    case widget == undo_button() or widget == undo_item() of {
+        true -> undo(me, s);
+        false -> case widget == clear_button() or widget == clear_item() of {
+            true -> clear_all(me, s);
+            false -> s
+        }
+    }
+}
+
+fn changed(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    case e.widget == width_slider() of {
+        true -> {
+            _: boolean <- run(me, gui@set_text(width_label(), concat(gui@decimal(e.value), " pt")));
+            with_pen(s, s.color, e.value)
+        };
+        false -> case e.widget == color_id() of {
+            true -> with_pen(s, e.value, s.width);
+            false -> s
+        }
+    }
+}
+
+// What an event does, without asking for the next one (the self-test calls it too).
+fn handle(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    case e.kind of {
+        :mouse_down -> pressed(e, me, s);
+        :mouse_dragged -> dragged(e, me, s);
+        :mouse_up -> released(e, me, s);
+        :key_down -> typed(e, me, s);
+        :clicked -> clicked(e.widget, me, s);
+        :changed -> changed(e, me, s);
+        _: atom -> s
+    }
+}
+
+fn on_event(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    case e.kind == :closed or e.kind == :quit of {
+        true -> {
+            _: boolean <- finish(2);
+            s
+        };
+        false -> {
+            s2: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } <- handle(e, me, s);
+            _: boolean <- case s.test and awaited(s.step, e) of {
+                true -> gui@get(me, 4, count_label());
+                false -> true
+            };
+            _: boolean <- next_event(me, s2);
+            s2
+        }
+    }
+}
+
+// ---- the self-test --------------------------------------------------------------------------
+//
+// A program cannot move the real mouse, so the self-test hands the event handler the events a
+// drag would send (handle is the same function real events go to), and gui@draw must accept every
+// display list it makes. The buttons it clicks for real, with gui@click. After each step it reads
+// the stroke count back with gui@get.
+
+fn ev(kind: atom, x: int64, y: int64, key: int64, modifiers: int64, text: string) -> { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string } {
+    { kind: kind, widget: canvas_id(), value: 1, x: x, y: y, key: key, modifiers: modifiers, text: text }
+}
+
+fn mouse(kind: atom, x: int64, y: int64) -> { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string } {
+    ev(kind, x, y, 0, 0, "")
+}
+
+fn a_stroke(me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }, x: int64, y: int64) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    s1: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } <- handle(mouse(:mouse_down, x, y), me, s);
+    s2: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } <- handle(mouse(:mouse_dragged, x + 60, y + 40), me, s1);
+    s3: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } <- handle(mouse(:mouse_dragged, x + 120, y), me, s2);
+    handle(mouse(:mouse_up, x + 120, y), me, s3)
+}
+
+fn a_dot(me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }, x: int64, y: int64) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    s1: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } <- handle(mouse(:mouse_down, x, y), me, s);
+    handle(mouse(:mouse_up, x, y), me, s1)
+}
+
+fn check_now(me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    _: boolean <- gui@get(me, 4, count_label());
+    s
+}
+
+// Step n's actions; steps 2 and 5 click a button and are checked when its :clicked comes.
+fn act(step: int64, me: actor_ref, s0: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } <- with_step(s0, step);
+    case step of {
+        1 -> check_now(me, a_dot(me, a_stroke(me, with_pen(s, gui@rgb(200, 40, 40), 6), 40, 40), 300, 200));
+        2 -> keep(run(me, gui@click(undo_button())), s);
+        3 -> check_now(me, handle(ev(:key_down, 0, 0, 6, 8, "z"), me, s));
+        4 -> check_now(me, handle(ev(:key_down, 0, 0, gui@key_delete(), 0, ""), me, a_stroke(me, s, 100, 300)));
+        _: int64 -> keep(run(me, gui@click(clear_button())), a_stroke(me, a_stroke(me, s, 10, 10), 200, 100))
+    }
+}
+
+fn keep(sent: boolean, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    s
+}
+
+fn awaited(step: int64, e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }) -> boolean {
+    (step == 2 and e.kind == :clicked and e.widget == undo_button()) or (step == 5 and e.kind == :clicked and e.widget == clear_button())
+}
+
+fn expected(step: int64) -> string {
+    case step of {
+        1 -> "Strokes: 2";
+        2 -> "Strokes: 1";
+        _: int64 -> "Strokes: 0"
+    }
+}
+
+fn checked(text: string, me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    case text == expected(s.step) of {
+        false -> {
+            _: boolean <- fail(gui@join4("self-test step ", gui@decimal(s.step), " reads ", text));
+            s
+        };
+        true -> case s.step >= 5 of {
+            true -> {
+                _: atom <- say("paint: self-test passed");
+                _: boolean <- finish(2);
+                s
+            };
+            false -> act(s.step + 1, me, s)
+        }
+    }
+}
+
+// ---- replies --------------------------------------------------------------------------------
+
+fn on_reply(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } {
+    case r.ok of {
+        false -> {
+            _: boolean <- fail(concat(concat(concat("request failed: ", atom_name(r.error)), " "), r.error_text));
+            s
+        };
+        true -> case r.id of {
+            10 -> {
+                _: boolean <- next_event(me, s);
+                case s.test of {
+                    true -> act(1, me, s);
+                    false -> s
+                }
+            };
+            2 -> on_event(gui@event_of(r.info), me, s);
+            4 -> checked(gui@state_of(r.info).text, me, s);
+            _: int64 -> s
+        }
+    }
+}
+
+fn client(msg: (:gui_reply, string), s: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) -> (:no_reply, { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 }) {
+    case msg of {
+        (:gui_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1048576 });
+                s2: { test: boolean, step: int64, strokes: string, current: string, npoints: int64, color: int64, width: int64 } <- case rc of {
+                    (:ok, text: string) -> on_reply(gui@decode(text), me, s);
+                    (:rejected, _why: atom) -> {
+                        _: boolean <- fail("a reply could not be re-created");
+                        s
+                    }
+                }
+            produces
+                pure (:no_reply, s2)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+fn reporter(report: string, st: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, st)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn wants_self_test(args: List[string, mem(normal)]) -> boolean {
+    case args of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, t: List[string, mem(normal)]] -> h == "--self-test" or wants_self_test(t)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        args: List[string, mem(normal)] <- program_args();
+        test: boolean <- wants_self_test(args);
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _e: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_events, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        me: actor_ref <- spawn(mk(test, 0, "", "", 0, gui@black(), 4), client, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- gui@apply(me, 10, interface());
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

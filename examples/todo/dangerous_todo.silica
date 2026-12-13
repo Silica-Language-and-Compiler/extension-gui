@@ -1,0 +1,507 @@
+// todo: a to-do list.
+//
+// Type a task and click Add (or press Return). Select a row, then Remove it or Mark it done (a
+// double click marks it too). The search field shows only the tasks that contain its text. File >
+// Clear Done (Cmd-Shift-K) removes the done tasks, after an alert asks you to confirm.
+//
+//   silica install gui && silica run .
+//   silica run . -- --self-test      # adds, marks, filters, removes and clears by itself, exits 2
+//
+// The tasks live in the actor's state as text, one line per task: "0" or "1" (done) and the
+// title. After every change the list gets its rows again with gui@set_items.
+module dangerous_todo;
+
+use gui;
+use dangerous_gui;
+
+fn task_field() -> int64 { 2 }
+fn add_button() -> int64 { 3 }
+fn search_id() -> int64 { 4 }
+fn list_id() -> int64 { 5 }
+fn remove_button() -> int64 { 6 }
+fn done_button() -> int64 { 7 }
+fn count_label() -> int64 { 8 }
+fn clear_done_item() -> int64 { 20 }
+fn confirm_alert() -> int64 { 30 }
+
+fn interface() -> string {
+    gui@join3(
+        gui@window(1, "To Do", 420, 460, gui@padded(16, gui@column(0, 10, gui@join5(
+            gui@row(0, 8, gui@join2(gui@text_field(task_field(), "", "A new task"), gui@button(add_button(), "Add"))),
+            gui@search_field(search_id(), "Search the tasks"),
+            gui@list(list_id(), "", 0 - 1),
+            gui@row(0, 8, gui@join4(gui@button(remove_button(), "Remove"), gui@button(done_button(), "Mark done"), gui@spacer(), gui@label(count_label(), "No tasks yet."))),
+            gui@label(0, "Double-click a task to mark it done or not done."))))),
+        gui@menu_bar(gui@menu("File", gui@menu_item(clear_done_item(), "Clear Done", "K"))),
+        gui@focus(task_field()))
+}
+
+fn mk(test: boolean, step: int64, tasks: string, filter: string) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    { test: test, step: step, tasks: tasks, filter: filter }
+}
+
+fn with_tasks(s: { test: boolean, step: int64, tasks: string, filter: string }, tasks: string) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    mk(s.test, s.step, tasks, s.filter)
+}
+
+// ---- tasks ----------------------------------------------------------------------------------
+
+fn byte(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn title(line: string) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(line, 1, length_bytes(line))
+    produces
+        pure out
+    end
+}
+
+fn is_done(line: string) -> boolean {
+    length_bytes(line) > 0 and byte(line, 0) == 49
+}
+
+fn matches(line: string, filter: string) -> boolean {
+    filter == "" or contains(title(line), filter)
+}
+
+fn row_text(line: string) -> string {
+    case is_done(line) of {
+        true -> concat("[x] ", title(line));
+        false -> concat("[  ] ", title(line))
+    }
+}
+
+fn toggled(line: string) -> string {
+    case is_done(line) of {
+        true -> concat("0", title(line));
+        false -> concat("1", title(line))
+    }
+}
+
+fn no_rows() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
+fn push(x: string, xs: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[string, mem(normal)] <- prepend[string, mem(normal)](x, xs)
+    produces
+        pure out
+    end
+}
+
+// The rows the list shows: the tasks that match the filter.
+fn rows(lines: List[string, mem(normal)], filter: string) -> List[string, mem(normal)] {
+    case lines of {
+        []: List[string, mem(normal)] -> no_rows();
+        [h: string, t: List[string, mem(normal)]] -> row_if(h, filter, rows(t, filter))
+    }
+}
+
+fn row_if(line: string, filter: string, rest: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case matches(line, filter) of {
+        true -> push(row_text(line), rest);
+        false -> rest
+    }
+}
+
+// Which task (counting from 0) the list's row is, with the filter; -1 for none.
+fn task_index(lines: List[string, mem(normal)], filter: string, row: int64, i: int64) -> int64 {
+    case lines of {
+        []: List[string, mem(normal)] -> 0 - 1;
+        [h: string, t: List[string, mem(normal)]] -> case matches(h, filter) and row == 0 of {
+            true -> i;
+            false -> task_index(t, filter, row - next_row(h, filter), i + 1)
+        }
+    }
+}
+
+fn next_row(line: string, filter: string) -> int64 {
+    case matches(line, filter) of {
+        true -> 1;
+        false -> 0
+    }
+}
+
+// The tasks with task target removed (how :remove) or marked the other way (how :toggle).
+fn edited(lines: List[string, mem(normal)], target: int64, i: int64, how: atom) -> List[string, mem(normal)] {
+    case lines of {
+        []: List[string, mem(normal)] -> no_rows();
+        [h: string, t: List[string, mem(normal)]] -> edit_one(h, i == target, how, edited(t, target, i + 1, how))
+    }
+}
+
+fn edit_one(line: string, hit: boolean, how: atom, rest: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case hit of {
+        false -> push(line, rest);
+        true -> case how of {
+            :toggle -> push(toggled(line), rest);
+            _: atom -> rest
+        }
+    }
+}
+
+fn not_done(lines: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case lines of {
+        []: List[string, mem(normal)] -> no_rows();
+        [h: string, t: List[string, mem(normal)]] -> case is_done(h) of {
+            true -> not_done(t);
+            false -> push(h, not_done(t))
+        }
+    }
+}
+
+fn count_of(lines: List[string, mem(normal)], n: int64) -> int64 {
+    case lines of {
+        []: List[string, mem(normal)] -> n;
+        [_h: string, t: List[string, mem(normal)]] -> count_of(t, n + 1)
+    }
+}
+
+fn done_of(lines: List[string, mem(normal)], n: int64) -> int64 {
+    case lines of {
+        []: List[string, mem(normal)] -> n;
+        [h: string, t: List[string, mem(normal)]] -> case is_done(h) of {
+            true -> done_of(t, n + 1);
+            false -> done_of(t, n)
+        }
+    }
+}
+
+fn tasks_text(n: int64) -> string {
+    case n == 1 of {
+        true -> "1 task";
+        false -> concat(gui@decimal(n), " tasks")
+    }
+}
+
+fn done_text(n: int64) -> string {
+    case n == 0 of {
+        true -> ", none done";
+        false -> concat(concat(", ", gui@decimal(n)), " done")
+    }
+}
+
+// "3 tasks, 1 done", or "Showing 1 of 3 tasks, 1 done" while searching.
+fn summary(lines: List[string, mem(normal)], filter: string) -> string {
+    all: string <- concat(tasks_text(count_of(lines, 0)), done_text(done_of(lines, 0)));
+    case filter == "" of {
+        true -> all;
+        false -> gui@join4("Showing ", gui@decimal(count_of(rows(lines, filter), 0)), " of ", all)
+    }
+}
+
+// ---- requests -------------------------------------------------------------------------------
+//
+// Request ids: 10 building the window, 1 any other apply, 2 an event, 3 reading the task field,
+// 5 reading the list's selection for Remove, 6 for Mark done, 4 a self-test check.
+
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+fn fail(why: string) -> boolean {
+    _: atom <- say(concat("todo: ", why));
+    finish(1)
+}
+
+fn next_event(me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> boolean {
+    case s.test of {
+        true -> gui@wait_event(me, 2, 5000);
+        false -> gui@wait_event(me, 2, 0 - 1)
+    }
+}
+
+fn run(me: actor_ref, commands: string) -> boolean {
+    gui@apply(me, 1, commands)
+}
+
+fn keep(sent: boolean, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    s
+}
+
+// The list's rows and the count again, then more commands (extra); the self-test then reads the
+// count back.
+fn refresh(me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }, extra: string) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    lines: List[string, mem(normal)] <- gui@split_lines(s.tasks);
+    _: boolean <- run(me, gui@join3(
+        gui@set_items(list_id(), gui@items(rows(lines, s.filter))),
+        gui@set_text(count_label(), summary(lines, s.filter)),
+        extra));
+    _: boolean <- case s.test of {
+        true -> gui@get(me, 4, count_label());
+        false -> true
+    };
+    s
+}
+
+// ---- what the user does ---------------------------------------------------------------------
+
+fn add(text: string, me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    case text == "" of {
+        true -> keep(run(me, gui@beep()), s);
+        false -> {
+            line: string <- concat("0", text);
+            tasks: string <- case s.tasks == "" of {
+                true -> line;
+                false -> gui@join3(s.tasks, "\n", line)
+            };
+            refresh(me, with_tasks(s, tasks), gui@join2(gui@set_text(task_field(), ""), gui@focus(task_field())))
+        }
+    }
+}
+
+// Remove (how :remove) or Mark done (how :toggle) the task on the list's row; a marked row stays
+// selected.
+fn on_row(row: int64, how: atom, me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    lines: List[string, mem(normal)] <- gui@split_lines(s.tasks);
+    i: int64 <- task_index(lines, s.filter, row, 0);
+    case row < 0 or i < 0 of {
+        true -> keep(run(me, gui@beep()), s);
+        false -> {
+            s2: { test: boolean, step: int64, tasks: string, filter: string } <- with_tasks(s, gui@items(edited(lines, i, 0, how)));
+            case how of {
+                :toggle -> refresh(me, s2, gui@set_value(list_id(), row));
+                _: atom -> refresh(me, s2, "")
+            }
+        }
+    }
+}
+
+fn search(text: string, me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    refresh(me, mk(s.test, s.step, s.tasks, text), "")
+}
+
+fn ask_to_clear(me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    n: int64 <- done_of(gui@split_lines(s.tasks), 0);
+    case n == 0 of {
+        true -> keep(run(me, gui@beep()), s);
+        false -> keep(run(me, gui@alert(confirm_alert(), :warning, "Clear the done tasks?",
+            concat(concat("The ", tasks_text(n)), " marked done will be removed."), "Clear\nCancel", 1)), s)
+    }
+}
+
+fn answered(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    case e.widget == confirm_alert() and e.value == 0 of {
+        true -> refresh(me, with_tasks(s, gui@items(not_done(gui@split_lines(s.tasks)))), "");
+        false -> s
+    }
+}
+
+fn clicked(widget: int64, me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    case widget of {
+        3 -> keep(gui@get(me, 3, task_field()), s);
+        6 -> keep(gui@get(me, 5, list_id()), s);
+        7 -> keep(gui@get(me, 6, list_id()), s);
+        20 -> ask_to_clear(me, s);
+        _: int64 -> s
+    }
+}
+
+// What an event does, without asking for the next one (the self-test calls it too).
+fn handle(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    case e.kind of {
+        :clicked -> clicked(e.widget, me, s);
+        :submitted -> case e.widget == task_field() of {
+            true -> add(e.text, me, s);
+            false -> s
+        };
+        :changed -> case e.widget == search_id() of {
+            true -> search(e.text, me, s);
+            false -> s
+        };
+        :activated -> on_row(e.value, :toggle, me, s);
+        :answered -> answered(e, me, s);
+        _: atom -> s
+    }
+}
+
+fn on_event(e: { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string }, me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    case e.kind == :closed or e.kind == :quit of {
+        true -> {
+            _: boolean <- finish(2);
+            s
+        };
+        false -> {
+            s2: { test: boolean, step: int64, tasks: string, filter: string } <- handle(e, me, s);
+            s3: { test: boolean, step: int64, tasks: string, filter: string } <- case s.test and s.step == 8 and e.kind == :clicked and e.widget == clear_done_item() of {
+                true -> keep(run(me, gui@answer(confirm_alert(), 0)), s2);
+                false -> s2
+            };
+            _: boolean <- next_event(me, s3);
+            s3
+        }
+    }
+}
+
+// ---- the self-test --------------------------------------------------------------------------
+//
+// It types with set_text and clicks with gui@click, and selects rows with set_value (Remove and
+// Mark done ask the list which row is selected, so that works as a real selection does). Typing
+// in the search field needs a person, so it hands the event handler the :changed event that would
+// send. Clear Done really opens its alert, and gui@answer presses Clear on it, so the real
+// :answered event comes back. Every change refreshes the list once, and after each one it reads
+// the count label back.
+
+fn user(kind: atom, widget: int64, value: int64, text: string) -> { kind: atom, widget: int64, value: int64, x: int64, y: int64, key: int64, modifiers: int64, text: string } {
+    { kind: kind, widget: widget, value: value, x: 0, y: 0, key: 0, modifiers: 0, text: text }
+}
+
+fn type_and_add(text: string, me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    keep(run(me, gui@join2(gui@set_text(task_field(), text), gui@click(add_button()))), s)
+}
+
+fn type_search(text: string, me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    _: boolean <- run(me, gui@set_text(search_id(), text));
+    handle(user(:changed, search_id(), 0, text), me, s)
+}
+
+fn act(step: int64, me: actor_ref, s0: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    s: { test: boolean, step: int64, tasks: string, filter: string } <- mk(s0.test, step, s0.tasks, s0.filter);
+    case step of {
+        1 -> type_and_add("Buy milk", me, s);
+        2 -> type_and_add("Walk the dog", me, s);
+        3 -> type_and_add("Write the report", me, s);
+        4 -> keep(run(me, gui@join2(gui@set_value(list_id(), 1), gui@click(done_button()))), s);
+        5 -> type_search("report", me, s);
+        6 -> keep(run(me, gui@join2(gui@set_value(list_id(), 0), gui@click(remove_button()))), s);
+        7 -> type_search("", me, s);
+        _: int64 -> keep(run(me, gui@click(clear_done_item())), s)
+    }
+}
+
+fn expected(step: int64) -> string {
+    case step of {
+        1 -> "1 task, none done";
+        2 -> "2 tasks, none done";
+        3 -> "3 tasks, none done";
+        4 -> "3 tasks, 1 done";
+        5 -> "Showing 1 of 3 tasks, 1 done";
+        6 -> "Showing 0 of 2 tasks, 1 done";
+        7 -> "2 tasks, 1 done";
+        _: int64 -> "1 task, none done"
+    }
+}
+
+fn checked(text: string, me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    case text == expected(s.step) of {
+        false -> {
+            _: boolean <- fail(gui@join4("self-test step ", gui@decimal(s.step), " reads ", text));
+            s
+        };
+        true -> case s.step >= 8 of {
+            true -> {
+                _: atom <- say("todo: self-test passed");
+                _: boolean <- finish(2);
+                s
+            };
+            false -> act(s.step + 1, me, s)
+        }
+    }
+}
+
+// ---- replies --------------------------------------------------------------------------------
+
+fn on_reply(r: { id: int64, op: atom, ok: boolean, error: atom, value: int64, error_text: string, info: string, data: string }, me: actor_ref, s: { test: boolean, step: int64, tasks: string, filter: string }) -> { test: boolean, step: int64, tasks: string, filter: string } {
+    case r.ok of {
+        false -> {
+            _: boolean <- fail(concat(concat(concat("request failed: ", atom_name(r.error)), " "), r.error_text));
+            s
+        };
+        true -> case r.id of {
+            10 -> {
+                _: boolean <- next_event(me, s);
+                case s.test of {
+                    true -> act(1, me, s);
+                    false -> s
+                }
+            };
+            2 -> on_event(gui@event_of(r.info), me, s);
+            3 -> add(gui@state_of(r.info).text, me, s);
+            4 -> checked(gui@state_of(r.info).text, me, s);
+            5 -> on_row(gui@state_of(r.info).value, :remove, me, s);
+            6 -> on_row(gui@state_of(r.info).value, :toggle, me, s);
+            _: int64 -> s
+        }
+    }
+}
+
+fn client(msg: (:gui_reply, string), s: { test: boolean, step: int64, tasks: string, filter: string }) -> (:no_reply, { test: boolean, step: int64, tasks: string, filter: string }) {
+    case msg of {
+        (:gui_reply, raw: string) -> {
+            sequence proc[transport, concurrency]
+                me: actor_ref <- self();
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 1048576 });
+                s2: { test: boolean, step: int64, tasks: string, filter: string } <- case rc of {
+                    (:ok, text: string) -> on_reply(gui@decode(text), me, s);
+                    (:rejected, _why: atom) -> {
+                        _: boolean <- fail("a reply could not be re-created");
+                        s
+                    }
+                }
+            produces
+                pure (:no_reply, s2)
+            end
+        }
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------
+
+fn reporter(report: string, st: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println_stderr(report);
+        _: boolean <- cast_exit(1)
+    produces
+        pure (:no_reply, st)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn wants_self_test(args: List[string, mem(normal)]) -> boolean {
+    case args of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, t: List[string, mem(normal)]] -> h == "--self-test" or wants_self_test(t)
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        args: List[string, mem(normal)] <- program_args();
+        test: boolean <- wants_self_test(args);
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _e: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_gui@worker, :dangerous_gui_events, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        me: actor_ref <- spawn(mk(test, 0, "", ""), client, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- gui@apply(me, 10, interface());
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
